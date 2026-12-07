@@ -1,0 +1,40 @@
+name: 更新油价调价日历
+
+on:
+  schedule:
+    - cron: "0 17 * * 0" # UTC 周日 17:00，即北京时间周一 01:00
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-calendar
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: 更新放假调休表并生成 ICS
+        run: |
+          python -B refresh_holidays.py
+          python -B oil_price_windows.py
+      - name: 发布变更
+        shell: bash
+        run: |
+          git add -- work_calendar.json china-oil.ics
+          if git diff --cached --quiet; then
+            echo "日历内容无变化"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m '更新成品油调价窗口日历'
+          git push

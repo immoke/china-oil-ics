@@ -34,7 +34,8 @@ jobs:
             echo "日历内容无变化"
             exit 0
           fi
+          updated_at=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')
           git -c user.name='github-actions[bot]' \
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m '更新成品油调价窗口日历'
+            commit -m "更新成品油调价窗口日历 ${updated_at}"
           git push

@@ -6,9 +6,10 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
 
@@ -16,7 +17,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 CALENDAR_PATH = PROJECT_DIR / "work_calendar.json"
 ICS_PATH = PROJECT_DIR / "china-oil.ics"
 ANCHOR = date(2026, 11, 26)
-BEIJING = timezone(timedelta(hours=8))
+CHINA_TZID = "Asia/Shanghai"
+BEIJING = timezone(timedelta(hours=8), CHINA_TZID)
 ONE_DAY = timedelta(days=1)
 WORKDAYS_PER_WINDOW = 10
 DEFAULT_TIMES = 80
@@ -25,7 +27,6 @@ DEFAULT_TIMES = 80
 @dataclass(frozen=True)
 class WorkCalendar:
     years: frozenset[int]
-    estimated_years: frozenset[int]
     holidays: frozenset[date]
     makeup_days: frozenset[date]
 
@@ -37,12 +38,6 @@ class WorkCalendar:
         )
 
 
-@dataclass(frozen=True)
-class Window:
-    day: date
-    estimated_calendar: bool = False
-
-
 def iso_date(value: str) -> date:
     day = date.fromisoformat(value)
     if day.isoformat() != value:
@@ -50,21 +45,25 @@ def iso_date(value: str) -> date:
     return day
 
 
+def is_gov_cn(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme == "https" and parsed.hostname in {"www.gov.cn", "app.www.gov.cn"}
+
+
 def load_calendar(path: Path) -> WorkCalendar:
     data = json.loads(path.read_text(encoding="utf-8"))
     years = set()
-    estimated_years = set()
     holidays = set()
     makeup_days = set()
 
     for year, calendar in data.items():
         year = int(year)
+        if calendar.get("estimated") or not is_gov_cn(calendar["source"]):
+            raise ValueError(f"{year} 年需要中国政府网的正式放假通知")
         years.add(year)
-        if calendar.get("estimated", False):
-            estimated_years.add(year)
         for start, end in calendar["holidays"]:
             first, last = iso_date(start), iso_date(end)
-            if not (first.year == last.year == year and first <= last):
+            if not (first.year <= year <= last.year and first <= last):
                 raise ValueError(f"{year} 年假期区间无效（{start} 至 {end}）")
             holidays.update(
                 first + timedelta(days=offset)
@@ -76,13 +75,12 @@ def load_calendar(path: Path) -> WorkCalendar:
                 raise ValueError(f"{year} 年周末补班日期无效（{day}）")
             makeup_days.add(day)
 
-    if not years:
-        raise ValueError("放假调休表为空")
+    if ANCHOR.year not in years or not set(range(ANCHOR.year, max(years) + 1)) <= years:
+        raise ValueError("需要从调价基准年份开始的连续官方工作日历")
     if holidays & makeup_days:
         raise ValueError("同一天同时列为放假和补班")
     return WorkCalendar(
-        frozenset(years), frozenset(estimated_years),
-        frozenset(holidays), frozenset(makeup_days),
+        frozenset(years), frozenset(holidays), frozenset(makeup_days),
     )
 
 
@@ -90,23 +88,14 @@ def calculate_windows(anchor: date, calendar: WorkCalendar) -> Iterator[date]:
     """排除起算日，每数满十个工作日返回一个窗口。"""
     day = anchor
     workdays = 0
-    while True:
+    end = date(max(calendar.years), 12, 31)
+    while day < end:
         day += ONE_DAY
         if calendar.is_workday(day):
             workdays += 1
             if workdays == WORKDAYS_PER_WINDOW:
                 yield day
                 workdays = 0
-
-
-def schedule(calendar: WorkCalendar) -> Iterator[Window]:
-    yield Window(ANCHOR)
-    first_counted_year = (ANCHOR + ONE_DAY).year
-    for day in calculate_windows(ANCHOR, calendar):
-        estimated = any(
-            first_counted_year <= year <= day.year for year in calendar.estimated_years
-        )
-        yield Window(day, estimated_calendar=estimated)
 
 
 def fold_ics_line(line: str) -> Iterator[bytes]:
@@ -120,7 +109,7 @@ def fold_ics_line(line: str) -> Iterator[bytes]:
     yield encoded
 
 
-def render_ics(windows: list[Window]) -> bytes:
+def render_ics(windows: list[date]) -> bytes:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
@@ -128,14 +117,21 @@ def render_ics(windows: list[Window]) -> bytes:
         "PRODID:-//iMoke//CN Oil Price Windows//ZH",
         "CALSCALE:GREGORIAN",
         "X-WR-CALNAME:国内成品油调价窗口",
+        f"X-WR-TIMEZONE:{CHINA_TZID}",
         "REFRESH-INTERVAL;VALUE=DURATION:P1W",
         "X-PUBLISHED-TTL:P1W",
+        "BEGIN:VTIMEZONE",
+        f"TZID:{CHINA_TZID}",
+        "BEGIN:STANDARD",
+        "DTSTART:19920101T000000",
+        "TZOFFSETFROM:+0800",
+        "TZOFFSETTO:+0800",
+        "TZNAME:CST",
+        "END:STANDARD",
+        "END:VTIMEZONE",
     ]
-    for window in windows:
-        day = window.day
+    for day in windows:
         description = f"调价窗口 {day} 24:00（北京时间）。实际结果以国家发展改革委公告为准。"
-        if window.estimated_calendar:
-            description += "窗口日期使用未公布年度的节假日估算。"
         reminders = (
             (day - ONE_DAY, "明天0时油价调整", "eve"),
             (day, "今日0时油价调整", "day"),
@@ -146,8 +142,7 @@ def render_ics(windows: list[Window]) -> bytes:
                 "BEGIN:VEVENT",
                 f"UID:{uid}",
                 f"DTSTAMP:{stamp}",
-                f"DTSTART;VALUE=DATE:{reminder_day:%Y%m%d}",
-                f"DTEND;VALUE=DATE:{reminder_day + ONE_DAY:%Y%m%d}",
+                f"DTSTART;TZID={CHINA_TZID}:{reminder_day:%Y%m%d}T090000",
                 f"SUMMARY:{title}",
                 f"DESCRIPTION:{description}",
                 "TRANSP:TRANSPARENT",
@@ -176,7 +171,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--times", type=int, default=DEFAULT_TIMES, metavar="次数",
-        help="导出的调价窗口次数，默认 %(default)s",
+        help="调价窗口导出上限，默认 %(default)s，最多导出到官方日历覆盖年底",
     )
     args = parser.parse_args()
     if args.times < 1:
@@ -187,11 +182,12 @@ def main() -> int:
         start = args.start_date or datetime.now(BEIJING).date()
         if start < ANCHOR:
             raise ValueError(f"最早可用的开始日期为 {ANCHOR}")
-        if start.year not in calendar.years:
-            raise ValueError(f"缺少 {start.year} 年日历数据")
-
-        upcoming = (window for window in schedule(calendar) if window.day >= start)
+        covered = chain((ANCHOR,), calculate_windows(ANCHOR, calendar))
+        upcoming = (day for day in covered if day >= start)
         windows = list(islice(upcoming, args.times))
+        if not windows:
+            print("官方调休表覆盖范围内暂无待导出的调价窗口")
+            return 0
         content = render_ics(windows)
         if ICS_PATH.exists():
             stamp_line = rb"(?m)^DTSTAMP:[0-9T]+Z\r?\n"
@@ -199,12 +195,9 @@ def main() -> int:
                 print("调价窗口日历无变化")
                 return 0
         write_file(ICS_PATH, content)
-        print(f"已导出 {len(windows)} 轮，{2 * len(windows)} 条全天事件")
-        print(f"调价窗口日期 {windows[0].day} 至 {windows[-1].day}（北京时间）")
+        print(f"已导出 {len(windows)} 轮，{2 * len(windows)} 条北京时间 09:00 提醒")
+        print(f"调价窗口日期 {windows[0]} 至 {windows[-1]}（北京时间）")
         print(f"ICS 文件 {ICS_PATH}")
-        estimated_count = sum(window.estimated_calendar for window in windows)
-        if estimated_count:
-            print(f"其中 {estimated_count} 轮使用节假日估算，详情见事件说明")
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.exit(2, f"错误 {exc}\n")

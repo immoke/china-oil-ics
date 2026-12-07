@@ -134,7 +134,7 @@ def render_ics(windows: list[date]) -> bytes:
         description = f"调价窗口 {day} 24:00（北京时间）。实际结果以国家发展改革委公告为准。"
         reminders = (
             (day - ONE_DAY, "明天0时油价调整", "eve"),
-            (day, "今日0时油价调整", "day"),
+            (day, "今日0时油价调整（已完成）", "day"),
         )
         for reminder_day, title, kind in reminders:
             uid = uuid5(NAMESPACE_URL, f"urn:imoke:cn-oil-price:{day}:{kind}")

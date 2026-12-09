@@ -133,14 +133,15 @@ def render_ics(windows: list[date]) -> bytes:
     for day in windows:
         description = f"调价窗口 {day} 24:00（北京时间）。实际结果以国家发展改革委公告为准。"
         reminders = (
-            (day - ONE_DAY, "明天0时油价调整", "eve"),
-            (day, "今日0时油价调整（已完成）", "day"),
+            (day, "明天0时油价调整", "eve"),
+            (day + ONE_DAY, "今日0时油价调整（已调整）", "day"),
         )
         for reminder_day, title, kind in reminders:
             uid = uuid5(NAMESPACE_URL, f"urn:imoke:cn-oil-price:{day}:{kind}")
             lines.extend((
                 "BEGIN:VEVENT",
                 f"UID:{uid}",
+                "SEQUENCE:1",
                 f"DTSTAMP:{stamp}",
                 f"DTSTART;TZID={CHINA_TZID}:{reminder_day:%Y%m%d}T090000",
                 f"SUMMARY:{title}",
@@ -167,7 +168,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--start-date", type=iso_date, metavar="YYYY-MM-DD",
-        help="从指定日期（含当天）筛选调价窗口，默认北京时间今天",
+        help="保留最后一条提醒在指定日期或之后的调价窗口，默认北京时间今天",
     )
     parser.add_argument(
         "--times", type=int, default=DEFAULT_TIMES, metavar="次数",
@@ -183,7 +184,7 @@ def main() -> int:
         if start < ANCHOR:
             raise ValueError(f"最早可用的开始日期为 {ANCHOR}")
         covered = chain((ANCHOR,), calculate_windows(ANCHOR, calendar))
-        upcoming = (day for day in covered if day >= start)
+        upcoming = (day for day in covered if day + ONE_DAY >= start)
         windows = list(islice(upcoming, args.times))
         if not windows:
             print("官方调休表覆盖范围内暂无待导出的调价窗口")
